@@ -139,7 +139,7 @@ static const char PORTAL_HTML[] PROGMEM = R"rawliteral(
   <div class="header">
     <h1>ALLSKY &amp; RADAR VIEW</h1>
     <p>Dual/Single Display Weather &amp; Sky Scope</p>
-    <div class="badge">v1.3.0 &bull; Dual GC9B72 360&times;360 &bull; MQTT &bull; RainViewer</div>
+    <div class="badge">v1.3.1 &bull; Dual GC9B72 360&times;360 &bull; MQTT &bull; RainViewer</div>
   </div>
 
   <nav class="tabs" aria-label="Settings sections">
@@ -172,7 +172,7 @@ static const char PORTAL_HTML[] PROGMEM = R"rawliteral(
         <div style="text-align:center; margin-top:16px; font-size:12px; color:var(--text-muted);">
           <a href="https://github.com/oldjiberjaber/AllskyRadarView" target="_blank" style="color:var(--primary); text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
             <svg height="15" width="15" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
-            oldjiberjaber/AllskyRadarView (v1.3.0)
+            oldjiberjaber/AllskyRadarView (v1.3.1)
           </a>
         </div>
       </div>
@@ -197,6 +197,24 @@ static const char PORTAL_HTML[] PROGMEM = R"rawliteral(
         <div class="seg">
           <button type="button" id="seg-auto" onclick="setBacklightMode(1)">Auto (Motion)</button>
           <button type="button" id="seg-manual" onclick="setBacklightMode(0)">Manual</button>
+        </div>
+
+        <div id="auto-range-wrap">
+          <div class="form-group">
+            <label for="auto_min">Auto Dark Floor (Min %)</label>
+            <div class="range-container">
+              <input type="range" name="auto_min" id="auto_min" min="5" max="80" value="{{AUTO_MIN}}" oninput="onAutoRangeInput('min')" onchange="onAutoRangeCommit()">
+              <span class="range-val" id="amin-val">{{AUTO_MIN}}%</span>
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom:4px;">
+            <label for="auto_max">Auto Daylight Ceiling (Max %)</label>
+            <div class="range-container">
+              <input type="range" name="auto_max" id="auto_max" min="20" max="100" value="{{AUTO_MAX}}" oninput="onAutoRangeInput('max')" onchange="onAutoRangeCommit()">
+              <span class="range-val" id="amax-val">{{AUTO_MAX}}%</span>
+            </div>
+          </div>
+          <div class="hint">Gamma 2.2 curve calibrated 5&ndash;1000 lx &bull; smooth ramp</div>
         </div>
 
         <div class="range-wrap" id="brightness-wrap">
@@ -486,10 +504,62 @@ function syncBacklightUI(isAuto) {
   if (bMan) bMan.classList.toggle('active', !isAuto);
   var mg = document.getElementById('motion-topic-group');
   if (mg) mg.style.display = isAuto ? 'block' : 'none';
+  var arWrap = document.getElementById('auto-range-wrap');
+  if (arWrap) arWrap.style.display = isAuto ? 'block' : 'none';
   var wrap = document.getElementById('brightness-wrap');
-  if (wrap) wrap.classList.toggle('is-disabled', isAuto);
+  if (wrap) wrap.style.display = isAuto ? 'none' : 'block';
   var hint = document.getElementById('brightness-hint');
-  if (hint) hint.innerText = isAuto ? 'Switch to Manual above to adjust live' : 'Drag slider for live PWM preview; release to save';
+  if (hint) {
+    hint.style.display = isAuto ? 'none' : 'block';
+    hint.innerText = isAuto ? '' : 'Drag slider for live PWM preview; release to save';
+  }
+}
+
+var arTimer = null;
+function clampAutoRange(changed) {
+  var mnEl = document.getElementById('auto_min');
+  var mxEl = document.getElementById('auto_max');
+  if (!mnEl || !mxEl) return { mn: 10, mx: 100 };
+  var mn = parseInt(mnEl.value, 10) || 10;
+  var mx = parseInt(mxEl.value, 10) || 100;
+  if (mn > mx) {
+    if (changed === 'min') { mx = mn; mxEl.value = mx; }
+    else { mn = mx; mnEl.value = mn; }
+  }
+  var mnV = document.getElementById('amin-val');
+  var mxV = document.getElementById('amax-val');
+  if (mnV) mnV.innerText = mn + '%';
+  if (mxV) mxV.innerText = mx + '%';
+  return { mn: mn, mx: mx };
+}
+
+function sendAutoRange(save) {
+  var r = clampAutoRange('');
+  var fb = document.getElementById('bl-feedback');
+  fetch('/set-brightness?auto_min=' + r.mn + '&auto_max=' + r.mx + '&save=' + (save ? '1' : '0'), { method: 'POST' })
+    .then(function(res) { return res.json(); })
+    .then(function(d) {
+      var lvl = document.getElementById('bl-level');
+      if (lvl) lvl.innerText = d.brightness_pct + '% (' + d.brightness_pwm + '/255)';
+      if (save && fb) {
+        fb.innerText = 'Saved range ' + d.auto_min_pct + '%\u2013' + d.auto_max_pct + '%';
+        setTimeout(function() { if (fb) fb.innerText = ''; }, 1800);
+      }
+    })
+    .catch(function() {});
+}
+
+function onAutoRangeInput(changed) {
+  isDraggingBr = true;
+  clampAutoRange(changed);
+  if (arTimer) clearTimeout(arTimer);
+  arTimer = setTimeout(function() { sendAutoRange(false); }, 120);
+}
+
+function onAutoRangeCommit() {
+  isDraggingBr = false;
+  if (arTimer) clearTimeout(arTimer);
+  sendAutoRange(true);
 }
 
 (function initBlUI() {
@@ -713,7 +783,7 @@ function refreshStatus() {
       var sn = document.getElementById('bl-sensor');
       if (sn) sn.innerText = d.auto_brightness ? (d.sensor_online ? 'Online' : 'Offline') : 'Disabled';
       var lx = document.getElementById('bl-lux');
-      if (lx) lx.innerText = d.auto_brightness ? (d.lux_received ? (Number(d.lux).toFixed(1) + ' lx') : 'Waiting...') : 'Disabled';
+      if (lx) lx.innerText = d.auto_brightness ? (d.lux_received ? (Number(d.lux).toFixed(1) + ' lx (' + d.lux_age_sec + 's)') : 'Waiting...') : 'Disabled';
       var mq = document.getElementById('bl-mqtt');
       if (mq) mq.innerText = d.mqtt_connected ? 'Connected' : 'Disconnected';
     })
@@ -868,6 +938,8 @@ void Portal::handleRoot() {
 
     // Display & System
     html.replace("{{BRIGHTNESS}}", String(activeConfig->brightness));
+    html.replace("{{AUTO_MIN}}", String(activeConfig->auto_min_pct));
+    html.replace("{{AUTO_MAX}}", String(activeConfig->auto_max_pct));
     html.replace("{{TZ}}", String(activeConfig->timezone));
 
     // Backlight & Presence Diagnostics
@@ -880,7 +952,8 @@ void Portal::handleRoot() {
     html.replace("{{BL_LEVEL}}", String(activePct) + "% (" + String(activePwm) + "/255)");
     html.replace("{{BL_PRESENCE}}", autoActive ? (snap.studyPresence ? "Detected" : "None") : "Disabled");
     html.replace("{{BL_SENSOR}}", autoActive ? (snap.studyMotionOnline ? "Online" : "Offline") : "Disabled");
-    html.replace("{{BL_LUX}}", autoActive ? (snap.luxTimestamp == 0 ? String("Waiting...") : (String(snap.localLux, 1) + " lx")) : String("Disabled"));
+    unsigned long luxAgeSec = (snap.luxTimestamp == 0) ? 0UL : ((millis() - snap.luxTimestamp) / 1000UL);
+    html.replace("{{BL_LUX}}", autoActive ? (snap.luxTimestamp == 0 ? String("Waiting...") : (String(snap.localLux, 1) + " lx (" + String(luxAgeSec) + "s)")) : String("Disabled"));
     html.replace("{{BL_MQTT}}", AllskyEngine::isConnected() ? "Connected" : "Disconnected");
 
     server.send(200, "text/html", html);
@@ -944,6 +1017,21 @@ void Portal::handleSave() {
         strncpy(activeConfig->motion_topic, mt.c_str(), sizeof(activeConfig->motion_topic) - 1);
         activeConfig->motion_topic[sizeof(activeConfig->motion_topic) - 1] = '\0';
     }
+    if (server.hasArg("auto_min")) {
+        int mn = server.arg("auto_min").toInt();
+        if (mn < 5) mn = 5;
+        if (mn > 80) mn = 80;
+        activeConfig->auto_min_pct = (uint8_t)mn;
+    }
+    if (server.hasArg("auto_max")) {
+        int mx = server.arg("auto_max").toInt();
+        if (mx < 20) mx = 20;
+        if (mx > 100) mx = 100;
+        activeConfig->auto_max_pct = (uint8_t)mx;
+    }
+    if (activeConfig->auto_max_pct < activeConfig->auto_min_pct) {
+        activeConfig->auto_max_pct = activeConfig->auto_min_pct;
+    }
     if (server.hasArg("brightness")) {
         int br = server.arg("brightness").toInt();
         if (br < 0) br = 0;
@@ -952,6 +1040,7 @@ void Portal::handleSave() {
     }
     if (server.hasArg("tz")) strncpy(activeConfig->timezone, server.arg("tz").c_str(), sizeof(activeConfig->timezone) - 1);
 
+    BacklightController::setAutoRange(activeConfig->auto_min_pct, activeConfig->auto_max_pct);
     ConfigManager::save(*activeConfig);
 
     bool wifiChanged = (strcmp(oldSsid, activeConfig->wifi_ssid) != 0) || (strcmp(oldPass, activeConfig->wifi_pass) != 0);
@@ -1035,6 +1124,25 @@ void Portal::handleSetBrightness() {
             autoChanged = true;
         }
     }
+    bool rangeChanged = false;
+    if (server.hasArg("auto_min")) {
+        int mn = server.arg("auto_min").toInt();
+        if (mn < 5) mn = 5;
+        if (mn > 80) mn = 80;
+        activeConfig->auto_min_pct = (uint8_t)mn;
+        rangeChanged = true;
+    }
+    if (server.hasArg("auto_max")) {
+        int mx = server.arg("auto_max").toInt();
+        if (mx < 20) mx = 20;
+        if (mx > 100) mx = 100;
+        activeConfig->auto_max_pct = (uint8_t)mx;
+        rangeChanged = true;
+    }
+    if (activeConfig->auto_max_pct < activeConfig->auto_min_pct) {
+        activeConfig->auto_max_pct = activeConfig->auto_min_pct;
+        rangeChanged = true;
+    }
     if (server.hasArg("value")) {
         int br = server.arg("value").toInt();
         if (br < 0) br = 0;
@@ -1042,6 +1150,9 @@ void Portal::handleSetBrightness() {
         activeConfig->brightness = (uint8_t)br;
     }
 
+    if (rangeChanged) {
+        BacklightController::setAutoRange(activeConfig->auto_min_pct, activeConfig->auto_max_pct);
+    }
     if (autoChanged) {
         AllskyEngine::init(*activeConfig);
     }
@@ -1055,12 +1166,15 @@ void Portal::handleSetBrightness() {
     uint8_t activePwm = activeAuto ? snap.activePwm : activeConfig->brightness;
     uint8_t activePct = activeAuto ? snap.activePct : (uint8_t)lroundf((activeConfig->brightness * 100.0f) / 255.0f);
 
-    char json[256];
+    char json[320];
     snprintf(json, sizeof(json),
         "{\"status\":\"ok\",\"auto_brightness\":%s,\"brightness\":%u,"
+        "\"auto_min_pct\":%u,\"auto_max_pct\":%u,"
         "\"brightness_pct\":%u,\"brightness_pwm\":%u,\"bl_status\":\"%s\"}",
         activeAuto ? "true" : "false",
         (unsigned int)activeConfig->brightness,
+        (unsigned int)activeConfig->auto_min_pct,
+        (unsigned int)activeConfig->auto_max_pct,
         (unsigned int)activePct,
         (unsigned int)activePwm,
         blStatus
@@ -1101,19 +1215,24 @@ void Portal::handleStatus() {
     }
     safeTopic[ti] = '\0';
 
-    char json[416];
+    unsigned long luxAgeSec = (snap.luxTimestamp == 0) ? 0UL : ((millis() - snap.luxTimestamp) / 1000UL);
+    char json[480];
     snprintf(json, sizeof(json),
         "{\"mqtt_connected\":%s,\"auto_brightness\":%s,\"motion_topic\":\"%s\",\"status\":\"%s\","
+        "\"auto_min_pct\":%u,\"auto_max_pct\":%u,"
         "\"presence\":%s,\"sensor_online\":%s,\"lux_received\":%s,"
-        "\"lux\":%.1f,\"brightness_pct\":%u,\"brightness_pwm\":%u}",
+        "\"lux\":%.1f,\"lux_age_sec\":%lu,\"brightness_pct\":%u,\"brightness_pwm\":%u}",
         AllskyEngine::isConnected() ? "true" : "false",
         activeAuto ? "true" : "false",
         safeTopic,
         statusText,
+        (unsigned int)activeConfig->auto_min_pct,
+        (unsigned int)activeConfig->auto_max_pct,
         snap.studyPresence ? "true" : "false",
         snap.studyMotionOnline ? "true" : "false",
         (snap.luxTimestamp != 0) ? "true" : "false",
         snap.localLux,
+        luxAgeSec,
         (unsigned int)activePct,
         (unsigned int)activePwm
     );

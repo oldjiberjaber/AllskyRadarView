@@ -34,7 +34,7 @@
   #define LCD_PIN_BL      5
 #endif
 
-#define APP_VERSION "v1.3.0"
+#define APP_VERSION "v1.3.1"
 #define GITHUB_URL  "github.com/oldjiberjaber/AllskyRadarView"
 
 // ==========================================
@@ -81,7 +81,7 @@ public:
             auto cfg = _light_instance.config();
             cfg.pin_bl      = bl_pin;         // Shared Backlight PWM
             cfg.invert      = false;
-            cfg.freq        = 44100;
+            cfg.freq        = 2000;           // 2 kHz PWM for clean GC9B72 LED driver dimming
             cfg.pwm_channel = pwm_chan;
             _light_instance.config(cfg);
             _panel_instance.setLight(&_light_instance);
@@ -282,6 +282,7 @@ void setup() {
     // Load saved settings
     ConfigManager::load(appConfig);
     BacklightController::init();
+    BacklightController::setAutoRange(appConfig.auto_min_pct, appConfig.auto_max_pct);
 
     // Initialize Shared Bus & Displays
     LGFX_Screen::initBus();
@@ -393,6 +394,7 @@ void loop() {
     if (Portal::isLiveRefreshRequested()) {
         const char* pName = (appConfig.data_product == 1) ? "IR SATELLITE" : "PRECIP RADAR";
         Serial.printf("[PORTAL] Configuration updated! Switching live to: %s (Mode: %d)\n", pName, appConfig.display_mode);
+        BacklightController::setAutoRange(appConfig.auto_min_pct, appConfig.auto_max_pct);
         BacklightController::applyIfNeeded(gfx_screen1, appConfig, true);
 
         // Keep MQTT active in all modes (updates Allsky subscription if mode/topic changed)

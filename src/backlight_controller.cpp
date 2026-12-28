@@ -10,42 +10,50 @@
 // 13+ keys in the Zigbee2MQTT StudyMotion payload without overflowing <256>.
 static SemaphoreHandle_t s_mutex = nullptr;
 static JsonDocument s_z2mDoc;
-static BacklightSnapshot s_state = { true, true, 0.0f, 0UL, 50, 119 };
+static BacklightSnapshot s_state = { true, true, 0.0f, 0UL, 50, 56 };
+static uint8_t s_minPct = 10;
+static uint8_t s_maxPct = 100;
 static bool s_dirty = true;
-static int s_lastAppliedPwm = -1;
+static int s_currentPwm = -1;
+static unsigned long s_lastRampMs = 0;
 
 static bool equalsIgnoreCase(const char *s, size_t len, const char *lit) {
     size_t litLen = strlen(lit);
     return (len == litLen) && (strncasecmp(s, lit, litLen) == 0);
 }
 
-static uint8_t computeBrightnessPct(bool presence, bool online, float lux, unsigned long luxTs) {
-    if (presence || !online) {
-        if (luxTs == 0) {
-            return 50;
-        }
-        if (lux <= 0.0f) {
-            return 10;
-        }
-        float cLux = (lux < 1.0f) ? 1.0f : lux;
-        float raw = 10.0f + 28.0f * log10f(cLux);
-        if (raw < 10.0f) raw = 10.0f;
-        if (raw > 100.0f) raw = 100.0f;
-        return (uint8_t)lroundf(raw);
+static uint8_t computeBrightnessPct(bool presence, bool online, float lux, unsigned long luxTs, uint8_t minPct, uint8_t maxPct) {
+    if (!presence && online) {
+        return 0;
     }
-    return 0;
+    if (luxTs == 0) {
+        if (50 < minPct) return minPct;
+        if (50 > maxPct) return maxPct;
+        return 50;
+    }
+    if (lux <= 5.0f) {
+        return minPct;
+    }
+    if (lux >= 1000.0f) {
+        return maxPct;
+    }
+    float u = powf((lux - 5.0f) / 995.0f, 0.42f);
+    float raw = (float)minPct + (float)(maxPct - minPct) * u;
+    if (raw < (float)minPct) raw = (float)minPct;
+    if (raw > (float)maxPct) raw = (float)maxPct;
+    return (uint8_t)lroundf(raw);
 }
 
 static uint8_t mapPctToPwm(uint8_t pct) {
     if (pct == 0) {
         return 0;
     }
-    if (pct < 10) pct = 10;
+    if (pct < 1) pct = 1;
     if (pct > 100) pct = 100;
-    float mapped = 10.0f + ((float)(pct - 10) * 245.0f / 90.0f);
-    if (mapped < 10.0f) mapped = 10.0f;
-    if (mapped > 255.0f) mapped = 255.0f;
-    return (uint8_t)lroundf(mapped);
+    float pwmF = 255.0f * powf((float)pct / 100.0f, 2.2f);
+    if (pwmF < 6.0f) pwmF = 6.0f;
+    if (pwmF > 255.0f) pwmF = 255.0f;
+    return (uint8_t)lroundf(pwmF);
 }
 
 static void recalculateLocked() {
@@ -53,7 +61,9 @@ static void recalculateLocked() {
         s_state.studyPresence,
         s_state.studyMotionOnline,
         s_state.localLux,
-        s_state.luxTimestamp
+        s_state.luxTimestamp,
+        s_minPct,
+        s_maxPct
     );
     uint8_t newPwm = mapPctToPwm(newPct);
     if (newPct != s_state.activePct || newPwm != s_state.activePwm) {
@@ -68,7 +78,8 @@ void BacklightController::init() {
         s_mutex = xSemaphoreCreateMutex();
     }
     reset();
-    s_lastAppliedPwm = -1;
+    s_currentPwm = -1;
+    s_lastRampMs = 0;
 }
 
 void BacklightController::reset() {
@@ -81,8 +92,27 @@ void BacklightController::reset() {
         s_dirty = true;
         xSemaphoreGive(s_mutex);
     } else {
-        s_state = { true, true, 0.0f, 0UL, 50, 119 };
+        s_state = { true, true, 0.0f, 0UL, 50, 56 };
         s_dirty = true;
+    }
+}
+
+void BacklightController::setAutoRange(uint8_t minPct, uint8_t maxPct) {
+    if (minPct < 5) minPct = 5;
+    if (minPct > 80) minPct = 80;
+    if (maxPct < 20) maxPct = 20;
+    if (maxPct > 100) maxPct = 100;
+    if (maxPct < minPct) maxPct = minPct;
+
+    if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_minPct = minPct;
+        s_maxPct = maxPct;
+        recalculateLocked();
+        xSemaphoreGive(s_mutex);
+    } else {
+        s_minPct = minPct;
+        s_maxPct = maxPct;
+        recalculateLocked();
     }
 }
 
@@ -246,26 +276,45 @@ void BacklightController::handleAvailabilityMessage(const char *payload, size_t 
 }
 
 void BacklightController::applyIfNeeded(lgfx::LGFX_Device &gfx, const AppConfig &cfg, bool force) {
-    uint8_t activePwm = 119;
-    bool dirty = false;
+    uint8_t activePwm = 56;
 
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         activePwm = s_state.activePwm;
-        dirty = s_dirty;
         s_dirty = false;
         xSemaphoreGive(s_mutex);
     } else {
         activePwm = s_state.activePwm;
-        dirty = s_dirty;
     }
 
     bool motionAuto = (cfg.auto_brightness != 0) && (cfg.motion_topic[0] != '\0');
     uint8_t targetPwm = motionAuto ? activePwm : cfg.brightness;
-    if (force || dirty || (int)targetPwm != s_lastAppliedPwm) {
-        // LovyanGFX Light_PWM::setBrightness(0) writes LEDC duty 0 directly with no minimum floor.
-        gfx.setBrightness(targetPwm);
-        s_lastAppliedPwm = (int)targetPwm;
-        Serial.printf("[BACKLIGHT] Applied PWM %u/255 (%s)\n", (unsigned int)targetPwm, motionAuto ? "auto" : "manual");
+
+    if (force || s_currentPwm < 0 || !motionAuto) {
+        if (force || (int)targetPwm != s_currentPwm) {
+            // LovyanGFX Light_PWM::setBrightness(0) writes LEDC duty 0 directly with no minimum floor.
+            gfx.setBrightness(targetPwm);
+            s_currentPwm = (int)targetPwm;
+            s_lastRampMs = millis();
+            Serial.printf("[BACKLIGHT] Applied PWM %u/255 (%s)\n", (unsigned int)targetPwm, motionAuto ? "auto" : "manual");
+        }
+    } else if (s_currentPwm != (int)targetPwm) {
+        unsigned long now = millis();
+        if (now - s_lastRampMs >= 20UL) {
+            int diff = (int)targetPwm - s_currentPwm;
+            int step = abs(diff) / 10;
+            if (step < 1) step = 1;
+            if (step > 12) step = 12;
+            s_currentPwm += (diff > 0) ? step : -step;
+            if ((diff > 0 && s_currentPwm > (int)targetPwm) ||
+                (diff < 0 && s_currentPwm < (int)targetPwm)) {
+                s_currentPwm = (int)targetPwm;
+            }
+            gfx.setBrightness((uint8_t)s_currentPwm);
+            s_lastRampMs = now;
+            if (s_currentPwm == (int)targetPwm) {
+                Serial.printf("[BACKLIGHT] Ramped PWM to %u/255 (auto)\n", (unsigned int)targetPwm);
+            }
+        }
     }
 }
 

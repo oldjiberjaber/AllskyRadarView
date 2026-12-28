@@ -19,6 +19,7 @@ class BacklightController {
 public:
     static void init();
     static void reset();
+    static void setAutoRange(uint8_t minPct, uint8_t maxPct);
     static void handleMotionMessage(const char *payload, size_t len);
     static void handleAvailabilityMessage(const char *payload, size_t len);
     static void applyIfNeeded(lgfx::LGFX_Device &gfx, const AppConfig &cfg, bool force = false);

@@ -53,6 +53,8 @@ struct AppConfig {
     char timezone[64];
     uint8_t brightness;            // 0 - 255
     uint8_t auto_brightness;       // 1: Auto (StudyMotion presence + lux), 0: Manual
+    uint8_t auto_min_pct;          // 5 - 80% perceptual dark floor (default: 10)
+    uint8_t auto_max_pct;          // 20 - 100% perceptual daylight ceiling (default: 100)
 };
 
 class ConfigManager {
@@ -149,6 +151,13 @@ public:
 
         cfg.brightness = prefs.getUChar("brightness", 220);
         cfg.auto_brightness = prefs.getUChar("auto_bl", 1);
+        cfg.auto_min_pct = prefs.getUChar("auto_min", 10);
+        if (cfg.auto_min_pct < 5) cfg.auto_min_pct = 5;
+        if (cfg.auto_min_pct > 80) cfg.auto_min_pct = 80;
+        cfg.auto_max_pct = prefs.getUChar("auto_max", 100);
+        if (cfg.auto_max_pct < 20) cfg.auto_max_pct = 20;
+        if (cfg.auto_max_pct > 100) cfg.auto_max_pct = 100;
+        if (cfg.auto_max_pct < cfg.auto_min_pct) cfg.auto_max_pct = cfg.auto_min_pct;
 
         prefs.end();
     }
@@ -192,6 +201,8 @@ public:
         prefs.putString("tz", cfg.timezone);
         prefs.putUChar("brightness", cfg.brightness);
         prefs.putUChar("auto_bl", cfg.auto_brightness);
+        prefs.putUChar("auto_min", cfg.auto_min_pct);
+        prefs.putUChar("auto_max", cfg.auto_max_pct);
 
         prefs.end();
         Serial.println("[CONFIG] Saved AllskyRadarView settings to NVS.");
