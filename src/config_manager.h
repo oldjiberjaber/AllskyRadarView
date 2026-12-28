@@ -24,6 +24,7 @@ struct AppConfig {
     char mqtt_topic[64];
     char mqtt_user[32];
     char mqtt_pass[32];
+    char motion_topic[64];
 
     // 4. Geolocation & Radar Data Source
     float latitude;
@@ -51,6 +52,7 @@ struct AppConfig {
     // 7. System & Hardware
     char timezone[64];
     uint8_t brightness;            // 0 - 255
+    uint8_t auto_brightness;       // 1: Auto (StudyMotion presence + lux), 0: Manual
 };
 
 class ConfigManager {
@@ -90,6 +92,14 @@ public:
         String mPass = prefs.getString("mq_pass", "");
         strncpy(cfg.mqtt_pass, mPass.c_str(), sizeof(cfg.mqtt_pass) - 1);
         cfg.mqtt_pass[sizeof(cfg.mqtt_pass) - 1] = '\0';
+
+        String mMotion = prefs.getString("mq_motion", "zigbee2mqtt/StudyMotion");
+        mMotion.trim();
+        while (mMotion.endsWith("/")) {
+            mMotion.remove(mMotion.length() - 1);
+        }
+        strncpy(cfg.motion_topic, mMotion.c_str(), sizeof(cfg.motion_topic) - 1);
+        cfg.motion_topic[sizeof(cfg.motion_topic) - 1] = '\0';
 
         // Geolocation & Radar
         cfg.latitude = prefs.getFloat("lat", 51.5074f);
@@ -138,6 +148,7 @@ public:
         cfg.timezone[sizeof(cfg.timezone) - 1] = '\0';
 
         cfg.brightness = prefs.getUChar("brightness", 220);
+        cfg.auto_brightness = prefs.getUChar("auto_bl", 1);
 
         prefs.end();
     }
@@ -156,6 +167,7 @@ public:
         prefs.putString("mq_topic", cfg.mqtt_topic);
         prefs.putString("mq_user", cfg.mqtt_user);
         prefs.putString("mq_pass", cfg.mqtt_pass);
+        prefs.putString("mq_motion", cfg.motion_topic);
 
         prefs.putFloat("lat", cfg.latitude);
         prefs.putFloat("lon", cfg.longitude);
@@ -179,6 +191,7 @@ public:
 
         prefs.putString("tz", cfg.timezone);
         prefs.putUChar("brightness", cfg.brightness);
+        prefs.putUChar("auto_bl", cfg.auto_brightness);
 
         prefs.end();
         Serial.println("[CONFIG] Saved AllskyRadarView settings to NVS.");

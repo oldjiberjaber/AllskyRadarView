@@ -1,8 +1,16 @@
 #include "allsky_engine.h"
+#include "backlight_controller.h"
 #include <WiFi.h>
 #include <LittleFS.h>
 #include <mqtt_client.h>
 #include <time.h>
+
+enum IncomingMqttTopic : uint8_t {
+    INCOMING_NONE = 0,
+    INCOMING_ALLSKY,
+    INCOMING_STUDY_MOTION,
+    INCOMING_STUDY_AVAIL
+};
 
 static esp_mqtt_client_handle_t s_mqttClient = nullptr;
 static uint8_t *s_incomingBuffer = nullptr;
@@ -13,6 +21,29 @@ static bool s_hasNewImage = false;
 static uint32_t s_imageCount = 0;
 static bool s_isConnected = false;
 static AllskyTelemetry s_telemetry;
+
+// File-scope routing & Zigbee2MQTT payload buffer (keeps MQTT callback stack lean)
+static IncomingMqttTopic s_incomingTopic = INCOMING_NONE;
+static char s_z2mPayloadBuf[1024];
+static size_t s_z2mPayloadLen = 0;
+static bool s_z2mPayloadOverflow = false;
+
+// Cached MQTT connection parameters to avoid unnecessary reconnects
+static char s_connHost[64] = "";
+static uint16_t s_connPort = 0;
+static char s_connUser[32] = "";
+static char s_connPass[32] = "";
+static char s_allskyTopic[64] = "";
+static bool s_subscribeAllsky = false;
+static char s_motionTopic[64] = "";
+static char s_motionAvailTopic[80] = "";
+static bool s_subscribeMotion = false;
+
+static bool topicEquals(const char *topic, int topicLen, const char *expected) {
+    if (!topic || !expected || topicLen <= 0) return false;
+    size_t expectedLen = strlen(expected);
+    return ((size_t)topicLen == expectedLen) && (memcmp(topic, expected, expectedLen) == 0);
+}
 
 extern volatile bool isOtaUpdating;
 
@@ -65,23 +96,36 @@ float AllskyEngine::calculateDctScale(uint16_t w, uint16_t h, uint16_t targetDim
 }
 
 static void allsky_mqtt_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
+    (void)handler_args;
+    (void)base;
     if (isOtaUpdating) return;
 
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
-            Serial.println("[ALLSKY MQTT] Connected to MQTT broker!");
+            Serial.println("[MQTT] Connected to MQTT broker!");
             s_isConnected = true;
-            if (handler_args) {
-                const AppConfig *cfg = (const AppConfig*)handler_args;
-                esp_mqtt_client_subscribe(s_mqttClient, cfg->mqtt_topic, 0);
-                Serial.printf("[ALLSKY MQTT] Subscribed to topic: %s\n", cfg->mqtt_topic);
+
+            if (s_subscribeMotion && s_motionTopic[0] != '\0') {
+                esp_mqtt_client_subscribe(s_mqttClient, s_motionTopic, 0);
+                Serial.printf("[MQTT] Subscribed to topic: %s\n", s_motionTopic);
+
+                esp_mqtt_client_subscribe(s_mqttClient, s_motionAvailTopic, 0);
+                Serial.printf("[MQTT] Subscribed to topic: %s\n", s_motionAvailTopic);
+            }
+
+            if (s_subscribeAllsky && s_allskyTopic[0] != '\0') {
+                esp_mqtt_client_subscribe(s_mqttClient, s_allskyTopic, 0);
+                Serial.printf("[ALLSKY MQTT] Subscribed to topic: %s\n", s_allskyTopic);
             }
             break;
 
         case MQTT_EVENT_DISCONNECTED:
-            Serial.println("[ALLSKY MQTT] Disconnected from broker.");
+            Serial.println("[MQTT] Disconnected from broker.");
             s_isConnected = false;
+            s_incomingTopic = INCOMING_NONE;
+            s_z2mPayloadLen = 0;
+            s_z2mPayloadOverflow = false;
             if (s_incomingBuffer) {
                 free(s_incomingBuffer);
                 s_incomingBuffer = nullptr;
@@ -89,28 +133,93 @@ static void allsky_mqtt_handler(void *handler_args, esp_event_base_t base, int32
             break;
 
         case MQTT_EVENT_DATA:
-            if (isOtaUpdating) return;
+            if (isOtaUpdating || event->current_data_offset < 0 || event->data_len < 0) return;
 
             if (event->current_data_offset == 0) {
-                s_totalBytesExpected = event->total_data_len;
-                Serial.printf("[ALLSKY MQTT] Incoming thumbnail: %u bytes\n", s_totalBytesExpected);
+                s_incomingTopic = INCOMING_NONE;
+                s_z2mPayloadLen = 0;
+                s_z2mPayloadOverflow = false;
 
-                if (s_incomingBuffer) {
-                    free(s_incomingBuffer);
-                    s_incomingBuffer = nullptr;
-                }
-                s_incomingBuffer = (uint8_t*)malloc(s_totalBytesExpected);
-                if (!s_incomingBuffer) {
-                    Serial.println("[ALLSKY MQTT] Out of RAM for incoming thumbnail!");
+                if (s_subscribeMotion && s_motionTopic[0] != '\0' &&
+                    topicEquals(event->topic, event->topic_len, s_motionTopic)) {
+                    s_incomingTopic = INCOMING_STUDY_MOTION;
+                } else if (s_subscribeMotion && s_motionAvailTopic[0] != '\0' &&
+                           topicEquals(event->topic, event->topic_len, s_motionAvailTopic)) {
+                    s_incomingTopic = INCOMING_STUDY_AVAIL;
+                } else if (s_subscribeAllsky && s_allskyTopic[0] != '\0' &&
+                           topicEquals(event->topic, event->topic_len, s_allskyTopic)) {
+                    s_incomingTopic = INCOMING_ALLSKY;
+                } else {
                     return;
                 }
+
+                if (s_incomingTopic == INCOMING_STUDY_MOTION || s_incomingTopic == INCOMING_STUDY_AVAIL) {
+                    if (event->total_data_len <= 0 || event->total_data_len >= (int)sizeof(s_z2mPayloadBuf)) {
+                        Serial.printf("[MQTT] Z2M payload size invalid/too large: %d bytes\n", event->total_data_len);
+                        s_z2mPayloadOverflow = true;
+                        return;
+                    }
+                } else if (s_incomingTopic == INCOMING_ALLSKY) {
+                    s_totalBytesExpected = event->total_data_len;
+                    Serial.printf("[ALLSKY MQTT] Incoming thumbnail: %u bytes\n", s_totalBytesExpected);
+
+                    if (s_incomingBuffer) {
+                        free(s_incomingBuffer);
+                        s_incomingBuffer = nullptr;
+                    }
+                    s_incomingBuffer = (uint8_t*)malloc(s_totalBytesExpected);
+                    if (!s_incomingBuffer) {
+                        Serial.println("[ALLSKY MQTT] Out of RAM for incoming thumbnail!");
+                        s_incomingTopic = INCOMING_NONE;
+                        return;
+                    }
+                }
             }
+
+            if (s_incomingTopic == INCOMING_STUDY_MOTION || s_incomingTopic == INCOMING_STUDY_AVAIL) {
+                if (s_z2mPayloadOverflow) {
+                    if (event->current_data_offset + event->data_len >= event->total_data_len) {
+                        s_incomingTopic = INCOMING_NONE;
+                        s_z2mPayloadOverflow = false;
+                    }
+                    return;
+                }
+                size_t offset = (size_t)event->current_data_offset;
+                size_t chunkLen = (size_t)event->data_len;
+                if (chunkLen > 0 && offset + chunkLen < sizeof(s_z2mPayloadBuf)) {
+                    memcpy(s_z2mPayloadBuf + offset, event->data, chunkLen);
+                    if (offset + chunkLen > s_z2mPayloadLen) {
+                        s_z2mPayloadLen = offset + chunkLen;
+                    }
+                } else if (chunkLen > 0) {
+                    s_z2mPayloadOverflow = true;
+                    return;
+                }
+
+                if (event->current_data_offset + event->data_len >= event->total_data_len) {
+                    s_z2mPayloadBuf[s_z2mPayloadLen] = '\0';
+                    IncomingMqttTopic finishedTopic = s_incomingTopic;
+                    size_t finishedLen = s_z2mPayloadLen;
+                    s_incomingTopic = INCOMING_NONE;
+                    s_z2mPayloadLen = 0;
+
+                    if (finishedTopic == INCOMING_STUDY_MOTION) {
+                        BacklightController::handleMotionMessage(s_z2mPayloadBuf, finishedLen);
+                    } else if (finishedTopic == INCOMING_STUDY_AVAIL) {
+                        BacklightController::handleAvailabilityMessage(s_z2mPayloadBuf, finishedLen);
+                    }
+                }
+                return;
+            }
+
+            if (s_incomingTopic != INCOMING_ALLSKY) return;
 
             if (s_incomingBuffer && event->data_len > 0) {
                 memcpy(s_incomingBuffer + event->current_data_offset, event->data, event->data_len);
             }
 
             if (event->current_data_offset + event->data_len == event->total_data_len) {
+                s_incomingTopic = INCOMING_NONE;
                 if (isOtaUpdating || !s_incomingBuffer) return;
 
                 Serial.printf("[ALLSKY MQTT] Complete frame received in RAM (%u bytes). Free heap: %u\n", 
@@ -142,8 +251,50 @@ static void allsky_mqtt_handler(void *handler_args, esp_event_base_t base, int32
 }
 
 void AllskyEngine::init(const AppConfig &cfg) {
-    if (strlen(cfg.mqtt_host) == 0) {
-        Serial.println("[ALLSKY] MQTT host empty, skipping Allsky client init.");
+    const char *host = (strlen(cfg.mqtt_host) > 0) ? cfg.mqtt_host : "192.168.0.6";
+    uint16_t port = (cfg.mqtt_port > 0) ? cfg.mqtt_port : 1883;
+    bool wantAllsky = (cfg.display_mode != MODE_SINGLE_RADAR) && (strlen(cfg.mqtt_topic) > 0);
+    const char *newTopic = wantAllsky ? cfg.mqtt_topic : "";
+
+    char newMotionTopic[64] = "";
+    bool wantMotion = (cfg.auto_brightness != 0) && (strlen(cfg.motion_topic) > 0);
+    if (wantMotion) {
+        strncpy(newMotionTopic, cfg.motion_topic, sizeof(newMotionTopic) - 1);
+        newMotionTopic[sizeof(newMotionTopic) - 1] = '\0';
+        size_t len = strlen(newMotionTopic);
+        while (len > 0 && (newMotionTopic[len - 1] == '/' || newMotionTopic[len - 1] == ' ' || newMotionTopic[len - 1] == '\t')) {
+            newMotionTopic[--len] = '\0';
+        }
+        if (len == 0) {
+            wantMotion = false;
+        }
+    }
+
+    bool motionConfigChanged = (wantMotion != s_subscribeMotion) || (strcmp(s_motionTopic, newMotionTopic) != 0);
+
+    // Fallback to previous mode: stop MQTT completely if neither Allsky nor motion sensor is needed
+    if (!wantAllsky && !wantMotion) {
+        stop();
+        s_subscribeAllsky = false;
+        s_subscribeMotion = false;
+        s_allskyTopic[0] = '\0';
+        s_motionTopic[0] = '\0';
+        s_motionAvailTopic[0] = '\0';
+        if (motionConfigChanged) {
+            BacklightController::reset();
+        }
+        Serial.println("[MQTT] Allsky (Radar Only) and Motion Sensor are both disabled; MQTT stopped.");
+        return;
+    }
+
+    if (s_mqttClient &&
+        strcmp(s_connHost, host) == 0 &&
+        s_connPort == port &&
+        strcmp(s_connUser, cfg.mqtt_user) == 0 &&
+        strcmp(s_connPass, cfg.mqtt_pass) == 0 &&
+        s_subscribeAllsky == wantAllsky &&
+        strcmp(s_allskyTopic, newTopic) == 0 &&
+        !motionConfigChanged) {
         return;
     }
 
@@ -151,30 +302,58 @@ void AllskyEngine::init(const AppConfig &cfg) {
         stop();
     }
 
+    strncpy(s_connHost, host, sizeof(s_connHost) - 1);
+    s_connHost[sizeof(s_connHost) - 1] = '\0';
+    s_connPort = port;
+    strncpy(s_connUser, cfg.mqtt_user, sizeof(s_connUser) - 1);
+    s_connUser[sizeof(s_connUser) - 1] = '\0';
+    strncpy(s_connPass, cfg.mqtt_pass, sizeof(s_connPass) - 1);
+    s_connPass[sizeof(s_connPass) - 1] = '\0';
+    strncpy(s_allskyTopic, newTopic, sizeof(s_allskyTopic) - 1);
+    s_allskyTopic[sizeof(s_allskyTopic) - 1] = '\0';
+    s_subscribeAllsky = wantAllsky;
+
+    strncpy(s_motionTopic, wantMotion ? newMotionTopic : "", sizeof(s_motionTopic) - 1);
+    s_motionTopic[sizeof(s_motionTopic) - 1] = '\0';
+    if (wantMotion) {
+        snprintf(s_motionAvailTopic, sizeof(s_motionAvailTopic), "%s/availability", s_motionTopic);
+    } else {
+        s_motionAvailTopic[0] = '\0';
+    }
+    s_subscribeMotion = wantMotion;
+
+    if (motionConfigChanged) {
+        BacklightController::reset();
+    }
+
     char uri[128];
-    snprintf(uri, sizeof(uri), "mqtt://%s:%u", cfg.mqtt_host, cfg.mqtt_port);
+    snprintf(uri, sizeof(uri), "mqtt://%s:%u", s_connHost, s_connPort);
 
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.uri = uri;
-    if (strlen(cfg.mqtt_user) > 0) mqtt_cfg.username = cfg.mqtt_user;
-    if (strlen(cfg.mqtt_pass) > 0) mqtt_cfg.password = cfg.mqtt_pass;
-    mqtt_cfg.user_context = (void*)&cfg;
+    if (s_connUser[0] != '\0') mqtt_cfg.username = s_connUser;
+    if (s_connPass[0] != '\0') mqtt_cfg.password = s_connPass;
+    mqtt_cfg.user_context = nullptr;
     mqtt_cfg.buffer_size = 4096;
+    mqtt_cfg.task_stack = 8192;
 
-    Serial.printf("[ALLSKY] Connecting to MQTT broker: %s\n", uri);
+    Serial.printf("[MQTT] Connecting to broker: %s\n", uri);
     s_mqttClient = esp_mqtt_client_init(&mqtt_cfg);
-    esp_mqtt_client_register_event(s_mqttClient, (esp_mqtt_event_id_t)ESP_EVENT_ANY_ID, allsky_mqtt_handler, (void*)&cfg);
+    esp_mqtt_client_register_event(s_mqttClient, (esp_mqtt_event_id_t)ESP_EVENT_ANY_ID, allsky_mqtt_handler, nullptr);
     esp_mqtt_client_start(s_mqttClient);
 }
 
 void AllskyEngine::stop() {
     if (s_mqttClient) {
-        Serial.println("[ALLSKY] Stopping MQTT client...");
+        Serial.println("[MQTT] Stopping MQTT client...");
         esp_mqtt_client_stop(s_mqttClient);
         esp_mqtt_client_destroy(s_mqttClient);
         s_mqttClient = nullptr;
         s_isConnected = false;
     }
+    s_incomingTopic = INCOMING_NONE;
+    s_z2mPayloadLen = 0;
+    s_z2mPayloadOverflow = false;
     if (s_incomingBuffer) {
         free(s_incomingBuffer);
         s_incomingBuffer = nullptr;

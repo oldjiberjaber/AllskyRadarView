@@ -7,11 +7,13 @@
 #include "portal.h"
 #include "radar_fetcher.h"
 #include "allsky_engine.h"
+#include "backlight_controller.h"
 
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
+  #define DEVICE_HOSTNAME "allsky-radar-s3"
   #define BOOT_BUTTON_PIN 0
   #define LCD_PIN_SCLK    4
   #define LCD_PIN_MOSI    3
@@ -21,6 +23,7 @@
   #define LCD_PIN_RST     5
   #define LCD_PIN_BL      6
 #else
+  #define DEVICE_HOSTNAME "allsky-radar-c3"
   #define BOOT_BUTTON_PIN 9
   #define LCD_PIN_SCLK    4
   #define LCD_PIN_MOSI    3
@@ -31,7 +34,7 @@
   #define LCD_PIN_BL      5
 #endif
 
-#define APP_VERSION "v1.1.0"
+#define APP_VERSION "v1.3.0"
 #define GITHUB_URL  "github.com/oldjiberjaber/AllskyRadarView"
 
 // ==========================================
@@ -224,11 +227,12 @@ void updateOtaProgress(LovyanGFX &gfx, int pct) {
 
 void setupOTA() {
     ArduinoOTA.setPort(3232);
-    ArduinoOTA.setHostname("AllskyRadarView");
+    ArduinoOTA.setHostname(DEVICE_HOSTNAME);
 
     ArduinoOTA.onStart([]() {
         isOtaUpdating = true;
         lastOtaPct = -1;
+        gfx_screen1.setBrightness(180);
         drawOtaScreen(gfx_screen1);
         if (appConfig.display_mode == MODE_DUAL_DISPLAY) {
             drawOtaScreen(gfx_screen2);
@@ -277,6 +281,7 @@ void setup() {
 
     // Load saved settings
     ConfigManager::load(appConfig);
+    BacklightController::init();
 
     // Initialize Shared Bus & Displays
     LGFX_Screen::initBus();
@@ -284,7 +289,7 @@ void setup() {
     gfx_screen1.init();
     gfx_screen1.setRotation(0);
     gfx_screen1.setColorDepth(16);
-    gfx_screen1.setBrightness(appConfig.brightness);
+    BacklightController::applyIfNeeded(gfx_screen1, appConfig, true);
 
     if (appConfig.display_mode == MODE_DUAL_DISPLAY) {
         gfx_screen2.init();
@@ -306,8 +311,10 @@ void setup() {
 
     // Connect to Wi-Fi
     if (ConfigManager::hasValidWiFi(appConfig)) {
-        Serial.printf("[WIFI] Connecting to '%s'...\n", appConfig.wifi_ssid);
+        Serial.printf("[WIFI] Connecting to '%s' as '%s'...\n", appConfig.wifi_ssid, DEVICE_HOSTNAME);
+        WiFi.setHostname(DEVICE_HOSTNAME);
         WiFi.mode(WIFI_STA);
+        WiFi.setHostname(DEVICE_HOSTNAME);
         WiFi.begin(appConfig.wifi_ssid, appConfig.wifi_pass);
 
         unsigned long startMs = millis();
@@ -327,7 +334,7 @@ void setup() {
 
     if (WiFi.status() == WL_CONNECTED) {
         String ipStr = "IP: " + WiFi.localIP().toString();
-        Serial.printf("[WIFI] Connected! IP: %s, RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        Serial.printf("[WIFI] Connected! Hostname: %s, IP: %s, RSSI: %d dBm\n", WiFi.getHostname(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
         drawBootScreen(gfx_screen1, "ALLSKY RADAR", "WI-FI CONNECTED", 80, ipStr.c_str());
         if (appConfig.display_mode == MODE_DUAL_DISPLAY) {
             drawBootScreen(gfx_screen2, "RADAR SCOPE", "WI-FI CONNECTED", 80, ipStr.c_str());
@@ -341,18 +348,15 @@ void setup() {
         setupOTA();
         Portal::startLocalServer(appConfig);
 
-        // Initialize Engines based on Display Mode
-        if (appConfig.display_mode == MODE_DUAL_DISPLAY || 
-            appConfig.display_mode == MODE_SINGLE_ALLSKY || 
-            appConfig.display_mode == MODE_SINGLE_CAROUSEL) {
-            AllskyEngine::init(appConfig);
-        }
+        // Always start MQTT client so Zigbee2MQTT StudyMotion backlight control works in all modes
+        AllskyEngine::init(appConfig);
 
         needRadarRefresh = true;
         needAllskyRefresh = true;
     } else {
         Serial.println("[WIFI] Failed to connect or no Wi-Fi credentials set. Starting AP mode.");
         Portal::startAP(appConfig);
+        gfx_screen1.setBrightness(200);
 
         gfx_screen1.startWrite();
         gfx_screen1.fillScreen(gfx_screen1.color565(8, 14, 24));
@@ -389,14 +393,10 @@ void loop() {
     if (Portal::isLiveRefreshRequested()) {
         const char* pName = (appConfig.data_product == 1) ? "IR SATELLITE" : "PRECIP RADAR";
         Serial.printf("[PORTAL] Configuration updated! Switching live to: %s (Mode: %d)\n", pName, appConfig.display_mode);
-        gfx_screen1.setBrightness(appConfig.brightness);
+        BacklightController::applyIfNeeded(gfx_screen1, appConfig, true);
 
-        // Reconnect MQTT if needed
-        if (appConfig.display_mode != MODE_SINGLE_RADAR) {
-            AllskyEngine::init(appConfig);
-        } else {
-            AllskyEngine::stop();
-        }
+        // Keep MQTT active in all modes (updates Allsky subscription if mode/topic changed)
+        AllskyEngine::init(appConfig);
 
         lastCarouselSwitch = millis();
         currentCarouselPhase = PHASE_RADAR;
@@ -421,6 +421,7 @@ void loop() {
             if (millis() - buttonPressStart > 3000) {
                 // Long Press (>3s) -> Launch Captive AP Portal
                 Serial.println("[BUTTON] Long press detected! Switching to AP setup mode...");
+                gfx_screen1.setBrightness(200);
                 Portal::startAP(appConfig);
                 buttonHeld = false;
                 delay(500);
@@ -450,6 +451,9 @@ void loop() {
         delay(10);
         return;
     }
+
+    // Apply automatic backlight & presence state updates
+    BacklightController::applyIfNeeded(gfx_screen1, appConfig);
 
     unsigned long now = millis();
 

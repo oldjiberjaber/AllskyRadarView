@@ -20,7 +20,9 @@ private:
     static void handleSave();
     static void handleSwitchMode();
     static void handleSwitchLayer();
+    static void handleSetBrightness();
     static void handleScan();
+    static void handleStatus();
     static void handleRestart();
     static void handleNotFound();
 };
